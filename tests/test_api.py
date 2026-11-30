@@ -215,6 +215,20 @@ class RustfyTests(unittest.TestCase):
             self.assertEqual(fresh[:2], [19, False])
             self.assertEqual(reused[:2], [19, True])
             self.assertEqual(reused[2], fresh[2])
+            artifact = Path(fresh[2])
+            rebuild_env = dict(os.environ, RUSTFY_CACHE_DIR=cache_dir)
+            for damage in ("missing", "empty"):
+                with self.subTest(damage=damage):
+                    if damage == "missing":
+                        artifact.unlink(missing_ok=True)
+                    else:
+                        artifact.write_bytes(b"")
+                    repair = subprocess.run(command, env=rebuild_env, capture_output=True,
+                                            text=True, check=False)
+                    self.assertEqual(repair.returncode, 0, repair.stderr)
+                    self.assertEqual(json.loads(repair.stdout), fresh)
+                    self.assertEqual(json.loads(subprocess.check_output(command, env=env, text=True)),
+                                     reused)
 
     def test_benchmark_cli_reports_verified_result(self):
         script = (

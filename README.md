@@ -75,6 +75,8 @@ Entries live in `~/.cache/rustfy/<sha256>/`. The key includes the normalized AST
 and signature, generator and native source, platform, architecture, and Python
 extension compatibility. Generated Rust is under `src/lib.rs` in each entry.
 On Windows the extension is a `.pyd`. On Linux and macOS it is a `.so`.
+If a cache entry is missing its extension or the extension is empty, Rustfy
+rebuilds that entry under the cache lock.
 
 Set `RUSTFY_CACHE_DIR` to use another cache, or `RUSTFY_CARGO` to select a Cargo
 executable. The first build normally fetches dependencies from the Cargo

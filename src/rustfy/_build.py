@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+from stat import S_ISREG
 import struct
 import subprocess
 import sys
@@ -157,6 +158,31 @@ def _load(module, artifact):
     return extension.run
 
 
+def _complete_artifact(artifact):
+    try:
+        metadata = artifact.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return S_ISREG(metadata.st_mode) and metadata.st_size > 0
+
+
+def _publish(staging, entry):
+    # The key lock protects publication. Do not remove the old entry until
+    # the replacement has built successfully and is ready to be published.
+    previous = staging.parent / "incomplete"
+    try:
+        entry.rename(previous)
+    except FileNotFoundError:
+        staging.rename(entry)
+        return
+
+    try:
+        staging.rename(entry)
+    except OSError:
+        previous.rename(entry)
+        raise
+
+
 def prepare(program):
     extension = sysconfig.get_config_var("EXT_SUFFIX")
     if not extension:
@@ -170,13 +196,11 @@ def prepare(program):
     artifact = entry / f"{module}{extension}"
     build_seconds = 0.0
 
-    cache_hit = artifact.is_file()
+    cache_hit = _complete_artifact(artifact)
     if not cache_hit:
         with _lock(root / f".{key}.lock"):
-            cache_hit = artifact.is_file()
+            cache_hit = _complete_artifact(artifact)
             if not cache_hit:
-                if entry.exists():
-                    raise BuildError(f"incomplete cache entry at {entry}")
                 with tempfile.TemporaryDirectory(prefix=".build-", dir=root) as temp:
                     staging = Path(temp) / "crate"
                     staging.mkdir()
@@ -185,7 +209,7 @@ def prepare(program):
                     library = _build(staging, root / ".cargo-target", module, source)
                     build_seconds = perf_counter() - start
                     shutil.copyfile(library, staging / artifact.name)
-                    staging.rename(entry)
+                    _publish(staging, entry)
 
     try:
         function = _load(module, artifact)
