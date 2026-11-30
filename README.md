@@ -64,10 +64,10 @@ cache hit, build time, and comparison count.
 With `verify=True`, the first three successful native calls also run the
 original Python function. Integers and booleans compare exactly, floats use
 `math.isclose` with `rel_tol=1e-9` and `abs_tol=1e-12`, and lists compare
-element by element. Same-sign infinities match. NaNs fail the check. A
-mismatch returns the Python result and disables Rust for that decorated
-function. Functions should be pure and their inputs should stay stable
-throughout the call.
+element by element. Zeros and infinities must have the same sign. NaNs fail
+the check. A mismatch returns the Python result and disables Rust for that
+decorated function. Functions should be pure and their inputs should stay
+stable throughout the call.
 
 ## Build cache
 

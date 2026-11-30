@@ -38,6 +38,8 @@ def _equivalent(python, rust):
     if kind is not type(rust):
         return False
     if kind is float:
+        if python == rust == 0.0:
+            return math.copysign(1.0, python) == math.copysign(1.0, rust)
         return math.isclose(python, rust, rel_tol=_REL_TOL, abs_tol=_ABS_TOL)
     if kind in (int, bool):
         return python == rust

@@ -55,6 +55,10 @@ def add_one(value: int) -> int:
     return value + 1
 
 
+def negate_float(value: float) -> float:
+    return -value
+
+
 def difference(first: int, second: int) -> int:
     return first - second
 
@@ -163,6 +167,23 @@ class RustfyTests(unittest.TestCase):
         self.assertEqual(info.backend, "python", info.reason)
         self.assertIn("mismatch", info.reason)
         self.assertEqual((info.checks, info.matches), (1, 0))
+
+    def test_shadow_rejects_opposite_signed_zeros(self):
+        from rustfy import _build
+
+        original = _build.prepare
+
+        def wrong_sign(*args, **kwargs):
+            return replace(original(*args, **kwargs), function=lambda value: 0.0)
+
+        with patch.object(_build, "prepare", side_effect=wrong_sign):
+            compiled = package.rustfy(verify=True)(negate_float)
+            self.assertEqual(math.copysign(1.0, compiled(0.0)), -1.0)
+            self.assertEqual(compiled(4.0), -4.0)
+        info = compiled.rustfy_info()
+        self.assertEqual((info.backend, info.checks, info.matches, info.fallbacks),
+                         ("python", 1, 0, 2))
+        self.assertIn("mismatch", info.reason)
 
     def test_build_failure_uses_python(self):
         with tempfile.TemporaryDirectory() as cache_dir:
