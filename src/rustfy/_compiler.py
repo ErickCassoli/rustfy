@@ -1,0 +1,413 @@
+"""Translate a small, typed Python AST to a Rust/PyO3 extension."""
+
+import ast
+from dataclasses import dataclass
+import inspect
+import math
+import sys
+import textwrap
+from types import CodeType, FunctionType
+
+
+class Unsupported(ValueError):
+    """A function uses Python semantics beyond the native subset."""
+
+
+INT, FLOAT, BOOL = "i64", "f64", "bool"
+VECTORS = {"Vec<i64>": INT, "Vec<f64>": FLOAT}
+READERS = {
+    INT: "read_int",
+    FLOAT: "read_float",
+    BOOL: "read_bool",
+    "Vec<i64>": "read_ints",
+    "Vec<f64>": "read_floats",
+}
+BUILTINS = dict(len=len, range=range, abs=abs, min=min, max=max, pow=pow)
+SQRT = math.sqrt
+
+
+@dataclass(frozen=True)
+class Program:
+    ast_key: str
+    rust: str
+    names: frozenset[str]
+
+    def bindings_match(self, function):
+        namespace = function.__globals__
+        for name in self.names:
+            if name == "math":
+                if namespace.get("math") is not math or math.sqrt is not SQRT:
+                    return False
+            elif namespace.get(name, function.__builtins__.get(name)) is not BUILTINS[name]:
+                return False
+        return True
+
+
+@dataclass(frozen=True)
+class Value:
+    code: str
+    kind: str
+
+
+def _annotation(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        node = ast.parse(node.value, mode="eval").body
+    if isinstance(node, ast.Name) and node.id in {"int", "float", "bool"}:
+        return {"int": INT, "float": FLOAT, "bool": BOOL}[node.id]
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "list":
+        item = _annotation(node.slice)
+        if item in (INT, FLOAT):
+            return f"Vec<{item}>"
+    raise Unsupported("annotations must be int, float, bool, list[int], or list[float]")
+
+
+def _require(value, kind):
+    if value.kind != kind:
+        raise Unsupported(f"expected {kind}, found {value.kind}")
+    return value.code
+
+
+def _truth(value):
+    if value.kind == BOOL:
+        return value.code
+    if value.kind == INT:
+        return f"({value.code} != 0)"
+    if value.kind == FLOAT:
+        return f"({value.code} != 0.0)"
+    raise Unsupported("expected a scalar condition")
+
+
+def _float(value):
+    if value.kind == FLOAT:
+        return value.code
+    if value.kind == INT:
+        return f"({value.code} as f64)"
+    raise Unsupported("expected a number")
+
+
+def _binary(operator, a, b):
+    kind = FLOAT if FLOAT in (a.kind, b.kind) else INT
+    if kind == FLOAT:
+        left, right = _float(a), _float(b)
+    else:
+        left, right = _require(a, INT), _require(b, INT)
+
+    if isinstance(operator, ast.Div):
+        if kind == INT:
+            return Value(f"rf::div_int({left}, {right})?", FLOAT)
+        return Value(f"rf::div_float({left}, {right})?", FLOAT)
+
+    if isinstance(operator, ast.Pow):
+        helper = "pow_float" if kind == FLOAT else "pow_int"
+        return Value(f"rf::{helper}({left}, {right})?", kind)
+
+    if isinstance(operator, (ast.FloorDiv, ast.Mod)) and kind == INT:
+        part = 0 if isinstance(operator, ast.FloorDiv) else 1
+        return Value(f"rf::divmod({left}, {right})?.{part}", INT)
+
+    arithmetic = {
+        ast.Add: ("+", "checked_add"),
+        ast.Sub: ("-", "checked_sub"),
+        ast.Mult: ("*", "checked_mul"),
+    }
+    if type(operator) not in arithmetic:
+        raise Unsupported(f"arithmetic operation {type(operator).__name__} on {kind}")
+    symbol, checked = arithmetic[type(operator)]
+    if kind == INT:
+        return Value(f"({left}).{checked}({right})?", INT)
+    return Value(f"({left} {symbol} {right})", FLOAT)
+
+
+def _comparison(operator, a, b):
+    symbols = {
+        ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=",
+        ast.Gt: ">", ast.GtE: ">=",
+    }
+    if type(operator) not in symbols:
+        raise Unsupported("unsupported comparison")
+    symbol = symbols[type(operator)]
+    if a.kind == b.kind and a.kind not in VECTORS:
+        return Value(f"({a.code} {symbol} {b.code})", BOOL)
+    if {a.kind, b.kind} == {INT, FLOAT}:
+        # A direct cast would change comparisons near the limits of f64 precision.
+        left = f"rf::exact_float({a.code})?" if a.kind == INT else a.code
+        right = f"rf::exact_float({b.code})?" if b.kind == INT else b.code
+        return Value(f"({left} {symbol} {right})", BOOL)
+    raise Unsupported("comparison of these types")
+
+
+class Compiler:
+    def __init__(self, node, local_names):
+        self.node = node
+        self.local_names = local_names
+        self.values = {}
+        self.parameters = []
+        self.names = set()
+        self.output = _annotation(node.returns)
+        self.loop_number = 0
+
+        args = node.args
+        if args.vararg or args.kwarg:
+            raise Unsupported("variadic parameters")
+        for argument in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            self.parameters.append(self.bind(argument.arg, _annotation(argument.annotation)))
+
+    def bind(self, name, kind):
+        value = self.values.get(name)
+        if value is None:
+            value = Value(f"v{len(self.values)}", kind)
+            self.values[name] = value
+        _require(value, kind)
+        return value
+
+    def reference(self, name):
+        if name not in self.values:
+            raise Unsupported(f"unknown variable {name!r}")
+        return self.values[name]
+
+    def builtin(self, name):
+        if name in self.local_names or name not in BUILTINS:
+            raise Unsupported(f"call to {name!r}")
+        self.names.add(name)
+
+    def indexed(self, node):
+        vector = self.expression(node.value)
+        if vector.kind not in VECTORS:
+            raise Unsupported("indexing requires a vector")
+        return vector, _require(self.expression(node.slice), INT)
+
+    def expression(self, node):
+        match node:
+            case ast.Constant(value=value) if type(value) is bool:
+                return Value("true" if value else "false", BOOL)
+            case ast.Constant(value=value) if type(value) is int and -(2**63) <= value < 2**63:
+                return Value(f"{value}i64", INT)
+            case ast.Constant(value=value) if type(value) is float and math.isfinite(value):
+                return Value(f"{value!r}f64", FLOAT)
+            case ast.Name(id=name):
+                return self.reference(name)
+            case ast.Subscript():
+                vector, index = self.indexed(node)
+                return Value(f"rf::get(&{vector.code}, {index})?", VECTORS[vector.kind])
+            case ast.BinOp(left=left, op=op, right=right):
+                return _binary(op, self.expression(left), self.expression(right))
+            case ast.UnaryOp(op=ast.Not(), operand=operand):
+                return Value(f"!({_truth(self.expression(operand))})", BOOL)
+            case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=9223372036854775808)):
+                if type(node.operand.value) is int:
+                    return Value("i64::MIN", INT)
+                return self.negate(self.expression(node.operand))
+            case ast.UnaryOp(op=ast.USub(), operand=operand):
+                return self.negate(self.expression(operand))
+            case ast.UnaryOp(op=ast.UAdd(), operand=operand):
+                value = self.expression(operand)
+                if value.kind in (INT, FLOAT):
+                    return value
+            case ast.Compare(left=left, ops=[op], comparators=[right]):
+                return _comparison(op, self.expression(left), self.expression(right))
+            case ast.BoolOp(op=op, values=values):
+                operator = " && " if isinstance(op, ast.And) else " || "
+                parts = [_require(self.expression(part), BOOL) for part in values]
+                return Value(f"({operator.join(parts)})", BOOL)
+            case ast.IfExp(test=test, body=body, orelse=otherwise):
+                left, right = self.expression(body), self.expression(otherwise)
+                if left.kind in VECTORS:
+                    raise Unsupported("vector expressions require a local variable")
+                condition = _truth(self.expression(test))
+                return Value(f"(if {condition} {{ {left.code} }} else {{ {_require(right, left.kind)} }})", left.kind)
+            case ast.Call(func=func, args=args, keywords=[]):
+                return self.call(func, [self.expression(arg) for arg in args])
+        kind = type(node).__name__
+        raise Unsupported(f"expression {kind} on line {getattr(node, 'lineno', '?')}")
+
+    @staticmethod
+    def negate(value):
+        if value.kind == FLOAT:
+            return Value(f"(-({value.code}))", FLOAT)
+        return Value(f"({_require(value, INT)}).checked_neg()?", INT)
+
+    def call(self, func, args):
+        match func:
+            case ast.Attribute(value=ast.Name(id="math"), attr="sqrt") if len(args) == 1:
+                if "math" in self.local_names:
+                    raise Unsupported("math is shadowed by a local variable")
+                self.names.add("math")
+                return Value(f"rf::sqrt({_float(args[0])})?", FLOAT)
+            case ast.Name(id=name):
+                self.builtin(name)
+                if name == "len" and len(args) == 1 and args[0].kind in VECTORS:
+                    return Value(f"({args[0].code}.len() as i64)", INT)
+                if name == "abs" and len(args) == 1:
+                    arg = args[0]
+                    if arg.kind == FLOAT:
+                        return Value(f"({arg.code}).abs()", FLOAT)
+                    return Value(f"({_require(arg, INT)}).checked_abs()?", INT)
+                if name in ("min", "max") and len(args) >= 2 and args[0].kind not in VECTORS:
+                    kind = args[0].kind
+                    code = args[0].code
+                    for arg in args[1:]:
+                        code = f"rf::{name}({code}, {_require(arg, kind)})"
+                    return Value(code, kind)
+                if name == "pow" and len(args) == 2:
+                    return _binary(ast.Pow(), *args)
+        raise Unsupported("unsupported call")
+
+    def assign(self, target, value):
+        match target:
+            case ast.Name(id=name):
+                if value.kind in VECTORS:
+                    raise Unsupported("use an annotated empty list for local vectors")
+                variable = self.bind(name, value.kind)
+                return f"{variable.code} = {value.code};"
+            case ast.Subscript():
+                vector, index = self.indexed(target)
+                self.mutable_vector(vector)
+                rhs = _require(value, VECTORS[vector.kind])
+                return f"{{ let rhs = {rhs}; let index = {index}; *rf::at_mut(&mut {vector.code}, index)? = rhs; }}"
+        raise Unsupported("unsupported assignment target")
+
+    def mutable_vector(self, value):
+        if value.kind not in VECTORS or value in self.parameters:
+            raise Unsupported("only locally allocated vectors can be mutated")
+
+    def for_loop(self, target, args, body, depth):
+        self.builtin("range")
+        values = [_require(self.expression(arg), INT) for arg in args]
+        if len(values) == 1:
+            values.insert(0, "0i64")
+        iterator = (
+            f"({values[0]})..({values[1]})" if len(values) == 2
+            else f"rf::Range::new({', '.join(values)})?"
+        )
+        variable = self.bind(target, INT).code
+        index = f"index{self.loop_number}"
+        self.loop_number += 1
+        return (
+            f"for {index} in {iterator} {{\n"
+            f"{'    ' * (depth + 1)}{variable} = {index};\n{self.block(body, depth + 1)}\n"
+            f"{'    ' * depth}}}"
+        )
+
+    def statement(self, node, depth):
+        indent = "    " * depth
+        match node:
+            case ast.Return(value=expr) if expr is not None:
+                value = self.expression(expr)
+                if value in self.parameters and value.kind in VECTORS:
+                    raise Unsupported("return a new list")
+                return f"return Some({_require(value, self.output)});"
+            case ast.Assign(targets=[target], value=expr):
+                return self.assign(target, self.expression(expr))
+            case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation, value=expr) if expr is not None:
+                kind = _annotation(annotation)
+                if kind in VECTORS and isinstance(expr, ast.List) and not expr.elts:
+                    variable = self.bind(name, kind)
+                    self.mutable_vector(variable)
+                    return f"{variable.code} = Vec::new();"
+                value = self.expression(expr)
+                _require(value, kind)
+                return self.assign(node.target, value)
+            case ast.AugAssign(target=ast.Name(id=name), op=op, value=expr):
+                result = _binary(op, self.reference(name), self.expression(expr))
+                return self.assign(node.target, result)
+            case ast.Expr(value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id=name), attr="append"), args=[expr], keywords=[]
+            )):
+                vector = self.reference(name)
+                self.mutable_vector(vector)
+                return f"{vector.code}.push({_require(self.expression(expr), VECTORS[vector.kind])});"
+            case ast.For(
+                target=ast.Name(id=target),
+                iter=ast.Call(func=ast.Name(id="range"), args=args, keywords=[]), body=body, orelse=[]
+            ) if 1 <= len(args) <= 3:
+                return self.for_loop(target, args, body, depth)
+            case ast.While(test=test, body=body, orelse=[]):
+                condition = _truth(self.expression(test))
+                return f"while {condition} {{\n{self.block(body, depth + 1)}\n{indent}}}"
+            case ast.If(test=test, body=body, orelse=otherwise):
+                condition = _truth(self.expression(test))
+                code = f"if {condition} {{\n{self.block(body, depth + 1)}\n{indent}}}"
+                if otherwise:
+                    code += f" else {{\n{self.block(otherwise, depth + 1)}\n{indent}}}"
+                return code
+            case ast.Pass():
+                return ""
+            case ast.Break():
+                return "break;"
+            case ast.Continue():
+                return "continue;"
+        raise Unsupported(f"statement {type(node).__name__} on line {node.lineno}")
+
+    def block(self, nodes, depth):
+        indent = "    " * depth
+        return "\n".join(indent + self.statement(node, depth) for node in nodes)
+
+    def compile(self):
+        body = self.node.body
+        if ast.get_docstring(self.node, clean=False) is not None:
+            body = body[1:]
+        statements = self.block(body, 1)
+        bindings = [f"{value.code}: {value.kind}" for value in self.parameters]
+        arguments = ", ".join("mut " + binding for binding in bindings)
+        declarations = "\n".join(
+            f"    let mut {value.code}: {value.kind};"
+            for value in self.values.values()
+            if value not in self.parameters
+        )
+        py_args = ", ".join(f"p{i}: &Bound<'_, PyAny>" for i, _ in enumerate(self.parameters))
+        conversions = ", ".join(
+            f"rf::{READERS[value.kind]}(p{i})?" for i, value in enumerate(self.parameters)
+        )
+        return f"""
+fn kernel({arguments}) -> Option<{self.output}> {{
+{declarations}
+{statements}
+    None
+}}
+
+#[pyfunction]
+fn run({py_args}) -> PyResult<{self.output}> {{
+    kernel({conversions}).ok_or_else(|| PyValueError::new_err("operation outside the native contract"))
+}}
+
+#[pymodule]
+fn RUSTFY_MODULE(module: &Bound<'_, PyModule>) -> PyResult<()> {{
+    module.add_function(wrap_pyfunction!(run, module)?)
+}}
+"""
+
+
+def _find_code(module_code, active):
+    for value in module_code.co_consts:
+        if not isinstance(value, CodeType):
+            continue
+        if value.co_name == active.co_name and value.co_firstlineno == active.co_firstlineno:
+            return value
+        nested = _find_code(value, active)
+        if nested is not None:
+            return nested
+    return None
+
+
+def compile_function(function):
+    if not isinstance(function, FunctionType) or function.__closure__:
+        raise Unsupported("expected a function without captured variables")
+    live_code = function.__code__
+    lines, first = inspect.findsource(function)
+    source = textwrap.dedent("".join(inspect.getblock(lines[first:])))
+    tree = ast.parse(source)
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        raise Unsupported("expected a synchronous function definition")
+    node = tree.body[0]
+    node.decorator_list = []
+
+    # Compile the whole source without executing it. Module imports can affect
+    # CPython bytecode generation, and the on-disk function may have been edited.
+    module = compile("".join(lines), live_code.co_filename, "exec",
+                     dont_inherit=True, optimize=sys.flags.optimize)
+    if _find_code(module, live_code) != live_code:
+        raise Unsupported("source differs from the active Python function")
+
+    compiler = Compiler(node, set(live_code.co_varnames))
+    rust = compiler.compile()
+    return Program(ast.dump(tree, include_attributes=False), rust, frozenset(compiler.names))

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustfy"
+version = "0.1.0"
+description = "Compile typed Python loops to Rust with a decorator and optional shadow checks."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["rust", "pyo3", "python", "ast", "jit"]
+
+[project.urls]
+Repository = "https://github.com/ErickCassoli/rustfy"
+Issues = "https://github.com/ErickCassoli/rustfy/issues"
+
+[project.scripts]
+rustfy = "rustfy.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rustfy = ["_prelude.rs"]
