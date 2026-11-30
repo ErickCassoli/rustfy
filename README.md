@@ -6,14 +6,15 @@ module across processes.
 
 ## Install
 
-Use CPython 3.10–3.14 with the GIL, Cargo, and a native linker. On Windows x64,
-use the Rust MSVC toolchain and Visual Studio C++ Build Tools.
-
 ```sh
-git clone https://github.com/ErickCassoli/rustfy.git
-cd rustfy
-python -m pip install .
+python -m pip install rustfy
 ```
+
+Use CPython 3.10–3.14 with the GIL. The package does not install a toolchain:
+the first call of a decorated function builds its extension, so Cargo and a
+native linker must already be installed. On Windows x64, use the Rust MSVC
+toolchain and Visual Studio C++ Build Tools. To work on Rustfy itself, install
+from a clone with `python -m pip install .`.
 
 Save decorated functions in a .py file so Rustfy can read their source.
 

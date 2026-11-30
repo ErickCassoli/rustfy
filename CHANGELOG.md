@@ -11,6 +11,11 @@
   lock. Before, the decorated function stayed on Python until the entry was
   deleted by hand.
 
+### Documentation
+
+- The README installs from PyPI with `pip install rustfy`, and says that the
+  first call of a decorated function needs Cargo and a native linker.
+
 ### Compatibility
 
 - The supported subset, the generated Rust, and the cache key are unchanged.
