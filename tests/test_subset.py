@@ -289,5 +289,81 @@ class TupleAssignment(NativeCase):
         self.assertEqual(retyped.rustfy_info().backend, "python")
 
 
+def direct_control_flow(values: list[int]) -> int:
+    item = -99
+    total = 0
+    for item in values:
+        if item < 0:
+            continue
+        if item == 7:
+            break
+        total += item
+    return total * 100 + item
+
+
+def sum_positive(values: list[float]) -> float:
+    total = 0.0
+    for value in values:
+        if value > 0.0:
+            total += value
+    return total
+
+
+def iterate_growing_list(limit: int) -> int:
+    items: list[int] = []
+    items.append(1)
+    total = 0
+    for item in items:
+        if item < limit:
+            items.append(item + 1)
+            continue
+        total += item
+    return total
+
+
+def iterate_after_rebinding() -> int:
+    a: list[int] = []
+    b: list[int] = []
+    a.append(1)
+    a.append(2)
+    b.append(10)
+    total = 0
+    for value in a:
+        total += value
+        a, b = b, a
+    return total
+
+
+class DirectListIteration(NativeCase):
+    def test_integer_loop_keeps_the_last_item_across_break_and_continue(self):
+        compiled = self.native(direct_control_flow, ([],), ([1, -2],), ([1, -2, 3, 7, 99],))
+        self.assertEqual(compiled([1, -2, 3, 7, 99]), 407)
+        self.assertEqual(compiled([1, -2]), 98)
+        self.assertEqual(compiled([]), -99)
+        self.assertEqual(compiled.rustfy_info().fallbacks, 0)
+
+    def test_float_loop_keeps_special_float_behavior_and_rejects_list_subclasses(self):
+        compiled = self.native(sum_positive, ([1.0, -2.0, 3.0],), ([],), ([-0.0, 0.0],))
+        self.assertEqual(compiled([-math.inf, math.nan, math.inf]), math.inf)
+        self.assertEqual(compiled.rustfy_info().fallbacks, 0)
+
+        class ReplacedIterator(list):
+            def __iter__(self):
+                return iter([19.0])
+
+        self.assertEqual(compiled(ReplacedIterator([1.0, 2.0])), 19.0)
+        self.assertEqual(compiled.rustfy_info().fallbacks, 1)
+
+    def test_appended_items_are_visited_even_after_continue(self):
+        compiled = self.native(iterate_growing_list, (0,), (1,), (9,))
+        self.assertEqual(compiled(9), 9)
+        self.assertEqual(compiled.rustfy_info().fallbacks, 0)
+
+    def test_rebinding_the_iterated_list_preserves_the_original_iterator(self):
+        compiled = package.rustfy(iterate_after_rebinding)
+        self.assertEqual(compiled(), 3)
+        self.assertEqual(compiled.rustfy_info().backend, "python")
+
+
 if __name__ == "__main__":
     unittest.main()

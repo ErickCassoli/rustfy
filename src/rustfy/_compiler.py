@@ -310,6 +310,34 @@ class Compiler:
             f"{'    ' * depth}}}"
         )
 
+    def sequence_loop(self, target, source, body, depth):
+        vector = self.reference(source)
+        if vector.kind not in VECTORS:
+            raise Unsupported("direct iteration requires a typed list")
+        variable = self.bind(target, VECTORS[vector.kind]).code
+        number = self.loop_number
+        self.loop_number += 1
+        item = f"item{number}"
+        indent = "    " * depth
+        if vector in self.parameters:
+            return (
+                f"for {item} in {vector.code}.iter().copied() {{\n"
+                f"{indent}    {variable} = {item};\n{self.block(body, depth + 1)}\n{indent}}}"
+            )
+
+        if any(isinstance(node, ast.Name) and node.id == source and isinstance(node.ctx, ast.Store)
+               for statement in body for node in ast.walk(statement)):
+            raise Unsupported("the iterated list is rebound inside the loop")
+        # Python list iterators see appended items. Recheck the length each time,
+        # and advance before the body so continue cannot skip the increment.
+        cursor = f"cursor{number}"
+        return (
+            f"{{\n{indent}    let mut {cursor} = 0usize;\n"
+            f"{indent}    while let Some({item}) = {vector.code}.get({cursor}).copied() {{\n"
+            f"{indent}        {cursor} += 1;\n{indent}        {variable} = {item};\n"
+            f"{self.block(body, depth + 2)}\n{indent}    }}\n{indent}}}"
+        )
+
     def statement(self, node, depth):
         indent = "    " * depth
         match node:
@@ -351,6 +379,8 @@ class Compiler:
                 iter=ast.Call(func=ast.Name(id="range"), args=args, keywords=[]), body=body, orelse=[]
             ) if 1 <= len(args) <= 3:
                 return self.for_loop(target, args, body, depth)
+            case ast.For(target=ast.Name(id=target), iter=ast.Name(id=source), body=body, orelse=[]):
+                return self.sequence_loop(target, source, body, depth)
             case ast.While(test=test, body=body, orelse=[]):
                 condition = _truth(self.expression(test))
                 return f"while {condition} {{\n{self.block(body, depth + 1)}\n{indent}}}"
