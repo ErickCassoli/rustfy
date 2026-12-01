@@ -75,3 +75,19 @@ Run `tools/verify_build_wheel.py --help` for the proof command. Use a fresh
 venv, an empty compilation cache path, and a process without Rust on PATH or
 in its home directory. The verifier installs local wheels only and checks
 their tags, native files, runtime results, fallback and process audit.
+
+### One command
+
+```sh
+python -m pip install build "setuptools>=77"
+python tools/prove_build_wheel.py [--work-dir DIR]
+```
+
+`prove_build_wheel.py` builds the runtime wheel and both example wheels with
+Cargo, then installs each in a new venv whose PATH holds only the venv and the
+system directories and whose home directory is empty, and runs the verifier
+there. It prints the wheel hashes, the backend of every function, the process
+attempts (0 expected) and the verifier JSON, and exits with 1 on any failure.
+Without `--work-dir` it uses a temporary directory and removes it after a
+passing run. The CI job `wheel without Cargo` runs it on Windows, Linux and
+macOS.
