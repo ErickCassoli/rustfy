@@ -9,17 +9,12 @@ jobs:
   test:
     name: ${{ matrix.os }} / CPython ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            python: "3.14"
-          - os: ubuntu-latest
-            python: "3.10"
-          - os: macos-latest
-            python: "3.14"
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     env:
       PYTHONUTF8: "1"
@@ -36,3 +31,112 @@ jobs:
         run: python -m pip install .
       - name: Test native execution and fallback
         run: python -m unittest discover -s tests -v
+
+  package:
+    name: build and check the wheel and the sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Build both files once and check them
+        run: |
+          python -m pip install build twine
+          python -m build --outdir dist
+          python -m twine check --strict dist/*
+          python -c "import hashlib, pathlib; [print(hashlib.sha256(p.read_bytes()).hexdigest(), p.name) for p in sorted(pathlib.Path('dist').iterdir())]"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustfy-dist
+          path: dist/
+          if-no-files-found: error
+
+  install:
+    name: install / ${{ matrix.os }} / CPython ${{ matrix.python }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.14"]
+
+    env:
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustfy-dist
+          path: dist
+      - name: Show toolchain
+        run: |
+          cargo --version
+          rustc --version
+      - name: Install the wheel in a new environment and run the native subset
+        run: python tools/smoke_installed.py --dist dist --kind wheel
+      - name: Install the sdist in a new environment and run the native subset
+        run: python tools/smoke_installed.py --dist dist --kind sdist
+
+  stress:
+    name: stress / ${{ matrix.os }} / CPython ${{ matrix.python }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.14"]
+
+    env:
+      PYTHONUTF8: "1"
+      RUSTFY_CACHE_DIR: ${{ runner.temp }}/rustfy-stress-cache
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: rustfy-dist
+          path: dist
+      - name: Install the built wheel
+        run: python -m pip install dist/*.whl
+      - name: Differential stress, Python against the decorated functions
+        run: |
+          python tools/stress.py semantics --output "$RUNNER_TEMP/semantics.json"
+          python tools/stress.py subset --output "$RUNNER_TEMP/subset.json"
+          python - "$RUNNER_TEMP/semantics.json" "$RUNNER_TEMP/subset.json" <<'PY'
+          import json, sys
+          total = divergences = 0
+          for path in sys.argv[1:]:
+              for name, case in json.load(open(path, encoding="utf-8"))["cases"].items():
+                  total += case["checks_after_shadow"]
+                  divergences += len(case["mismatches"])
+          print(f"{total} comparisons after the three verified calls, {divergences} divergences")
+          PY
+      - name: Cache reuse, concurrent builds and repair
+        run: python tools/stress.py cache "$RUNNER_TEMP/cache-run" --output "$RUNNER_TEMP/cache.json"
+      - name: A cache written by the published 0.1.1 is reused by this build
+        run: |
+          python -m pip install --no-deps --target "$RUNNER_TEMP/rustfy-0.1.1" rustfy==0.1.1
+          python tools/stress.py cache "$RUNNER_TEMP/cache-run-0.1.1" --previous-src "$RUNNER_TEMP/rustfy-0.1.1" --output "$RUNNER_TEMP/cache-0.1.1.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: stress-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/*.json
+          if-no-files-found: warn
