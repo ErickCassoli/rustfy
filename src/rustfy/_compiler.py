@@ -310,6 +310,12 @@ class Compiler:
             case ast.AugAssign(target=ast.Name(id=name), op=op, value=expr):
                 result = _binary(op, self.reference(name), self.expression(expr))
                 return self.assign(node.target, result)
+            case ast.AugAssign(target=ast.Subscript() as target, op=op, value=expr):
+                # v[i] op= x reads v[i], applies the operator, and stores the result.
+                vector, index = self.indexed(target)
+                self.mutable_vector(vector)
+                current = Value(f"rf::get(&{vector.code}, {index})?", VECTORS[vector.kind])
+                return self.assign(target, _binary(op, current, self.expression(expr)))
             case ast.Expr(value=ast.Call(
                 func=ast.Attribute(value=ast.Name(id=name), attr="append"), args=[expr], keywords=[]
             )):
