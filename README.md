@@ -70,6 +70,40 @@ the check. A mismatch returns the Python result and disables Rust for that
 decorated function. Functions should be pure and their inputs should stay
 stable throughout the call.
 
+### In development
+
+Install the development source with `python -m pip install .` from the checkout.
+
+- Numeric lists support direct `for value in items` loops. A locally allocated
+  list can use `items[i] += value`. A loop over a local list visits appended
+  elements and falls back if the list name is rebound inside the loop.
+- Flat assignment such as `a, b = b, a + b` evaluates the right-hand values
+  first. The compiler also handles indexed targets and permutations of distinct
+  local lists, such as `previous, current = current, previous`.
+- Fixed returns such as `tuple[int, float]` support one to twelve `int`, `float`,
+  and `bool` values. Use a literal tuple in the `return` statement.
+- Exact `str` inputs support length, indexing, iteration, comparisons, and
+  character membership in string literals. Operations use Unicode code points.
+  Inputs with unpaired surrogates and string subclasses use Python for the call.
+
+A function can request compact double output with the standard library's
+`array` constructor. Its Python implementation returns the same array if the
+native call falls back. The development build compares tuple and array elements
+individually with `verify=True`.
+
+```python
+from array import array
+from rustfy import rustfy
+
+
+@rustfy(verify=True)
+def scale(samples: list[float], factor: float) -> array:
+    output: list[float] = []
+    for sample in samples:
+        output.append(sample * factor)
+    return array("d", output)
+```
+
 ## Build cache
 
 Entries live in `~/.cache/rustfy/<sha256>/`. The key includes the normalized AST

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Compile direct iteration over numeric lists and augmented assignments to
+  elements of local lists.
+- Compile flat parallel assignments, swaps of local lists, and fixed scalar
+  tuple returns.
+- Accept read-only `str` inputs for simple operations on Unicode code points.
+- Accelerate explicit `array('d', values)` returns from `list[float]` kernels.
+
 ## 0.1.1 - 2026-12-01
 
 ### Fixed

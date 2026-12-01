@@ -1,6 +1,7 @@
 """Compare equivalent moving-average algorithms across Python and Rustfy."""
 
 import argparse
+from array import array
 import ctypes as C
 import ctypes.wintypes as W
 import json
@@ -42,6 +43,21 @@ def rolling(values: list[float], width: int) -> list[float]:
         total += values[i]
         result.append(total / width)
     return result
+
+
+def rolling_array(values: list[float], width: int) -> array:
+    result: list[float] = []
+    if len(values) < width:
+        return array("d", result)
+    total = 0.0
+    for i in range(width):
+        total += values[i]
+    result.append(total / width)
+    for i in range(width, len(values)):
+        total -= values[i - width]
+        total += values[i]
+        result.append(total / width)
+    return array("d", result)
 
 
 def copy_values(values: list[float]) -> list[float]:
@@ -113,9 +129,11 @@ def peak_working_set():
 
 
 def memory_sample(backend):
-    fn = rustfy(rolling) if backend == "rust" else rolling
+    function = rolling_array if backend.endswith("_array") else rolling
+    native = backend.startswith("rust")
+    fn = rustfy(function) if native else function
     fn([100.0] * WINDOW, WINDOW)
-    if backend == "rust":
+    if native:
         assert fn.rustfy_info().backend == "rust" and fn.rustfy_info().cache_hit, fn.rustfy_info()
     data = values_for(SIZES[-1])
     before = peak_working_set()
@@ -124,8 +142,10 @@ def memory_sample(backend):
     return {"peak_before_bytes": before, "peak_after_bytes": peak_working_set()}
 
 
-def benchmark(repeats, cache_state):
+def benchmark(repeats, cache_state, array_output):
     kernels = {"direct": rustfy(verify=True)(direct), "rolling": rustfy(verify=True)(rolling)}
+    if array_output:
+        kernels["rolling_array"] = rustfy(verify=True)(rolling_array)
     cold = {}
     sample = values_for(SIZES[0])
     for name, kernel in kernels.items():
@@ -143,6 +163,8 @@ def benchmark(repeats, cache_state):
     funcs = {"python_direct": direct, "rust_direct": kernels["direct"],
              "python_rolling": rolling, "rust_rolling": kernels["rolling"],
              "python_builtin_direct": direct_builtin}
+    if array_output:
+        funcs.update(python_rolling_array=rolling_array, rust_rolling_array=kernels["rolling_array"])
     results = []
     for size in SIZES:
         data = values_for(size)
@@ -162,7 +184,8 @@ def benchmark(repeats, cache_state):
         results.append(result)
     memory = {}
     if sys.platform == "win32":
-        for backend in ("python", "rust"):
+        backends = ("python", "rust", "python_array", "rust_array") if array_output else ("python", "rust")
+        for backend in backends:
             result = subprocess.run([sys.executable, __file__, "--memory", backend],
                                     capture_output=True, check=True, text=True, encoding="utf-8")
             memory[backend] = json.loads(result.stdout)
@@ -176,9 +199,10 @@ def main():
     p.add_argument("--repeats", type=int, default=9)
     p.add_argument("--cache", choices=("cold", "cached"), default="cold")
     p.add_argument("--output", type=Path)
-    p.add_argument("--memory", choices=("python", "rust"))
+    p.add_argument("--array-output", action="store_true")
+    p.add_argument("--memory", choices=("python", "rust", "python_array", "rust_array"))
     args = p.parse_args()
-    data = memory_sample(args.memory) if args.memory else benchmark(args.repeats, args.cache)
+    data = memory_sample(args.memory) if args.memory else benchmark(args.repeats, args.cache, args.array_output)
     text = json.dumps(data, indent=2) + "\n"
     if args.output:
         args.output.write_text(text, encoding="utf-8")

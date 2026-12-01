@@ -1,6 +1,7 @@
 """Deterministic Rustfy differential and cache stress. Use a dedicated cache."""
 
 import argparse
+from array import array
 import itertools
 import json
 import math
@@ -106,7 +107,9 @@ def equivalent(expected, actual):
         if math.isnan(expected):
             return math.isnan(actual)
         return math.isclose(expected, actual, rel_tol=1e-12, abs_tol=0.0)
-    if isinstance(expected, list):
+    if isinstance(expected, array) and expected.typecode != actual.typecode:
+        return False
+    if isinstance(expected, (list, tuple, array)):
         return len(expected) == len(actual) and all(map(equivalent, expected, actual))
     return actual == expected
 
@@ -213,6 +216,45 @@ def semantics():
             "diagnostics": {"bindings": ["len", "min", "max", "math.sqrt"],
                             "changed_defaults": True, "unsupported_permanent": True,
                             "nan_shadow_permanent": True}}
+
+
+def subset_semantics():
+    from benchmark_rolling import rolling_array
+    import capability_cases as cases
+
+    seed = 20261201
+    rng = random.Random(seed)
+    values_i = [[], [0], [-1, 0, HIGH], [LOW, HIGH + 1], [1, 2, 0]]
+    values_i.extend([rng.randint(-10000, 10000) for _ in range(rng.randrange(33))] for _ in range(512))
+    values_f = [[], [0.0], [-0.0, 0.0], [math.nan], [math.inf, -math.inf], [1e308, -1e308], [1, 2.0]]
+    values_f.extend([rng.uniform(-200.0, 200.0) for _ in range(rng.randrange(33))] for _ in range(512))
+    moduli = list(itertools.product([0, 1, 2, 15, 92, 200], [0, 1, -4, 7, HIGH, HIGH + 1]))
+    moduli.extend((rng.randint(-10, 200), rng.randint(-10000, 10000)) for _ in range(512))
+    words = ["", "a", "a\0", "\u00e9", "e\u0301", "\U0001f642", "\ud800", "\udfff"]
+    words.extend("".join(rng.choices("aeiouxy\0\u00e9\u0301\U0001f642", k=rng.randrange(21))) for _ in range(512))
+    pairs = list(itertools.product(words[:8], repeat=2))
+    pairs.extend(zip(words[8:], reversed(words[8:])))
+    results = {
+        "list_iteration_and_augmented_index": trial(
+            cases.histogram, ([0, 1, 2], 3), args_only((values, rng.choice([-3, 0, 1, 3, 16])) for values in values_i)),
+        "list_iteration_float": trial(
+            cases.count_above, ([0.0, 1.0, 3.0], 1.0),
+            args_only((values, rng.choice([-math.inf, -1.0, -0.0, 1.0, math.inf, math.nan])) for values in values_f)),
+        "nested_convolution": trial(
+            cases.convolve, ([2.0, 4.0], [1.0, -3.0]), args_only(zip(values_f, reversed(values_f)))),
+        "scalar_tuple_assignment": trial(cases.fib_mod, (15, 97), args_only(moduli)),
+        "list_element_swaps": trial(
+            cases.insertion_sort, ([1.0, 3.0, -1.0],), args_only((values,) for values in values_f)),
+        "tuple_return": trial(cases.mean_std, ([1.0, 2.0, 3.0],), args_only((values,) for values in values_f)),
+        "text_iteration_and_membership": trial(
+            cases.count_vowels_in, ("banana",), args_only((word,) for word in words)),
+        "text_indexing": trial(cases.hamming, ("a\0", "\u00e9\0"), args_only(pairs)),
+        "text_and_local_list_swaps": trial(cases.levenshtein_str, ("loja", "lojas"), args_only(pairs)),
+        "array_return": trial(
+            rolling_array, ([1.0, 2.0, 3.0], 2),
+            args_only((values, rng.choice([-2, 0, 1, 2, 5, 40])) for values in values_f)),
+    }
+    return {"seed": seed, "data": "synthetic", "cases": results}
 
 
 def cache_worker(kind, gate=None):
@@ -332,7 +374,7 @@ def cache_matrix(root, previous_src=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("semantics", "cache", "worker"))
+    parser.add_argument("mode", choices=("semantics", "subset", "cache", "worker"))
     parser.add_argument("target", nargs="?")
     parser.add_argument("gate", nargs="?")
     parser.add_argument("--output", type=Path)
@@ -341,6 +383,8 @@ def main():
     a = parser.parse_args()
     if a.mode == "semantics":
         result = semantics()
+    elif a.mode == "subset":
+        result = subset_semantics()
     elif a.mode == "cache":
         result = cache_matrix(Path(a.target), a.previous_src)
     else:
@@ -350,7 +394,7 @@ def main():
         a.output.write_text(payload, encoding="utf-8")
     else:
         print(payload, end="")
-    if a.mode == "semantics" and any(row["mismatches"] for row in result["cases"].values()):
+    if a.mode in ("semantics", "subset") and any(row["mismatches"] for row in result["cases"].values()):
         return 1
     return 0
 
