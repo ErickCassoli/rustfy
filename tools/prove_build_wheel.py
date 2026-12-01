@@ -20,11 +20,9 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import platform
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 from zipfile import ZipFile
 
@@ -60,19 +58,10 @@ def consumer_environment(base, venv, home, cache):
     return env
 
 
-def host_platform_override():
-    """Cargo builds for this machine only: tag a universal2 Python's wheel for that architecture."""
-    tag = sysconfig.get_platform()
-    if sys.platform == "darwin" and tag.endswith("-universal2"):
-        return {"_PYTHON_HOST_PLATFORM": f"{tag.rsplit('-', 1)[0]}-{platform.machine()}"}
-    return {}
-
-
 def builder_environment(base, cache):
     env = {name: value for name, value in base.items() if name != "RUSTFY_DEMO_PURE"}
     env["RUSTFY_CACHE_DIR"] = str(cache)
     env.setdefault("CARGO_BUILD_JOBS", "10")
-    env.update(host_platform_override())
     return env
 
 

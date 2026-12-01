@@ -3,7 +3,6 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 
 def load_driver():
@@ -129,20 +128,11 @@ class NativeArchitectureTests(unittest.TestCase):
         problem = self.driver.tag_overclaim("demo-0.0.1-cp314-cp314-win_amd64.whl", {"pkg/rf.pyd": frozenset()})
         self.assertIn("pkg/rf.pyd", problem)
 
-    def test_universal2_python_is_tagged_for_the_architecture_cargo_builds(self):
-        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="arm64"), \
-                patch("sysconfig.get_platform", return_value="macosx-11.0-universal2"):
-            self.assertEqual(self.driver.host_platform_override(), {"_PYTHON_HOST_PLATFORM": "macosx-11.0-arm64"})
-        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="x86_64"), \
-                patch("sysconfig.get_platform", return_value="macosx-10.13-universal2"):
-            self.assertEqual(self.driver.host_platform_override(), {"_PYTHON_HOST_PLATFORM": "macosx-10.13-x86_64"})
-
-    def test_other_platforms_keep_their_own_tag(self):
-        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="arm64"), \
-                patch("sysconfig.get_platform", return_value="macosx-11.0-arm64"):
-            self.assertEqual(self.driver.host_platform_override(), {})
-        with patch("sys.platform", "linux"), patch("sysconfig.get_platform", return_value="linux-x86_64"):
-            self.assertEqual(self.driver.host_platform_override(), {})
+    def test_builder_environment_gets_no_platform_override(self):
+        env = self.driver.builder_environment({"RUSTFY_DEMO_PURE": "1", "KEEP": "x"}, Path("cargo-cache"))
+        self.assertNotIn("_PYTHON_HOST_PLATFORM", env)
+        self.assertNotIn("RUSTFY_DEMO_PURE", env)
+        self.assertEqual((env["KEEP"], env["RUSTFY_CACHE_DIR"]), ("x", str(Path("cargo-cache"))))
 
 
 def load_verifier():

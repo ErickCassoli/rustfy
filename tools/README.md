@@ -94,9 +94,10 @@ there. It prints the wheel hashes, the backend of every function, the process
 attempts (0 expected) and the verifier JSON, and exits with 1 on any failure.
 It also reads the CPU architecture from the header of each extension in the
 native wheel and fails if the wheel tag promises more than the binary holds,
-for example `universal2` on an arm64-only file. Cargo builds only for the host,
-so with a universal2 Python on macOS the script sets `_PYTHON_HOST_PLATFORM`
-(as cibuildwheel does) to tag the wheel for the host architecture.
+for example `universal2` on an arm64-only file. The check is independent of
+the Rustfy hook, which chooses the tag itself: Cargo builds only for the host,
+so `RustfyBuildExt` reads the architecture of each compiled extension and
+narrows a `universal2` tag to it.
 Without `--work-dir` it uses a temporary directory and removes it after a
 passing run. The CI job `wheel without Cargo` runs it on Windows, Linux and
 macOS.
