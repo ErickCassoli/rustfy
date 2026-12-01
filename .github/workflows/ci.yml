@@ -36,3 +36,34 @@ jobs:
         run: python -m pip install .
       - name: Test native execution and fallback
         run: python -m unittest discover -s tests -v
+
+  wheel-without-cargo:
+    name: wheel without Cargo / ${{ matrix.os }} / CPython ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: "3.14"
+          - os: ubuntu-latest
+            python: "3.14"
+          - os: macos-latest
+            python: "3.14"
+
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Show the toolchain used only to build
+        run: |
+          cargo --version
+          rustc --version
+      - name: Install build tools
+        run: python -m pip install build "setuptools>=77"
+      - name: Build the example wheels, then install and run them without Cargo
+        run: python tools/prove_build_wheel.py
