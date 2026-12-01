@@ -32,6 +32,27 @@ python tools/stress.py cache /tmp/rustfy-cache-run --output cache.json
   checks that the current version reuses and repairs it, and that the older
   one reads the repaired entry.
 
+The CI job `stress` installs the built wheel and runs `semantics`, `subset`,
+`cache`, and `cache --previous-src` on Windows, Linux, and macOS with CPython
+3.10 and 3.14. For the last one, `pip install --no-deps --target DIR rustfy==0.1.1`
+provides the published 0.1.1 package.
+
+## `smoke_installed.py`
+
+```sh
+python -m build --outdir dist
+python tools/smoke_installed.py --dist dist --kind wheel
+python tools/smoke_installed.py --dist dist --kind sdist
+```
+
+Installs the one rustfy wheel or sdist of `dist` in a new venv with an empty
+cache, then runs seven kernels in a new process: list iteration, `items[i] += x`,
+parallel assignment, a fixed tuple return, a `str` input, an `array('d')` return,
+and the energy example. Every kernel must run in Rust with `verify=True`, with
+three native calls that equal Python and no fallback. A second process must
+reuse the compiled extensions. It needs Cargo and a native linker. The CI job
+`install` runs it on the files that the `package` job built once.
+
 ## `benchmark_rolling.py`
 
 ```sh
