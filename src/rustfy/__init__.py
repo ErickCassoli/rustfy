@@ -1,5 +1,6 @@
 """Compile typed numeric Python functions on demand with Rust and PyO3."""
 
+from array import array
 from dataclasses import dataclass
 from functools import wraps
 import inspect
@@ -43,7 +44,9 @@ def _equivalent(python, rust):
         return math.isclose(python, rust, rel_tol=_REL_TOL, abs_tol=_ABS_TOL)
     if kind in (int, bool):
         return python == rust
-    if kind in (list, tuple):
+    if kind is array and python.typecode != rust.typecode:
+        return False
+    if kind in (list, tuple, array):
         return len(python) == len(rust) and all(_equivalent(a, b) for a, b in zip(python, rust))
     return False
 
@@ -107,7 +110,8 @@ class _Runner:
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             values = tuple(bound.arguments.values())
-        return self.native.function(*values)
+        result = self.native.function(*values)
+        return array("d", result) if self.program.array_output else result
 
     def compare(self, python, rust):
         self.checks += 1

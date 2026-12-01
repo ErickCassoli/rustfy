@@ -1,6 +1,7 @@
 """Translate a small, typed Python AST to a Rust/PyO3 extension."""
 
 import ast
+from array import array
 from dataclasses import dataclass
 import inspect
 import math
@@ -23,7 +24,7 @@ READERS = {
     "Vec<i64>": "read_ints",
     "Vec<f64>": "read_floats",
 }
-BUILTINS = dict(len=len, range=range, abs=abs, min=min, max=max, pow=pow)
+BUILTINS = dict(len=len, range=range, abs=abs, min=min, max=max, pow=pow, array=array)
 SQRT = math.sqrt
 
 
@@ -32,6 +33,7 @@ class Program:
     ast_key: str
     rust: str
     names: frozenset[str]
+    array_output: bool
 
     def bindings_match(self, function):
         namespace = function.__globals__
@@ -54,17 +56,19 @@ def _rust_tuple(items):
     return f"({', '.join(items)},)"
 
 
-def _annotation(node, *, tuple_return=False):
+def _annotation(node, *, returns=False):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         node = ast.parse(node.value, mode="eval").body
     if isinstance(node, ast.Name) and node.id in SCALARS:
         return SCALARS[node.id]
+    if returns and isinstance(node, ast.Name) and node.id == "array":
+        return "array"
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         if node.value.id == "list":
             item = _annotation(node.slice)
             if item in (INT, FLOAT):
                 return f"Vec<{item}>"
-        if tuple_return and node.value.id == "tuple":
+        if returns and node.value.id == "tuple":
             items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
             if 1 <= len(items) <= 12 and all(isinstance(item, ast.Name) and item.id in SCALARS for item in items):
                 return _rust_tuple(SCALARS[item.id] for item in items)
@@ -154,7 +158,9 @@ class Compiler:
         self.values = {}
         self.parameters = []
         self.names = set()
-        self.output = _annotation(node.returns, tuple_return=True)
+        output = _annotation(node.returns, returns=True)
+        self.array_output = output == "array"
+        self.output = f"Vec<{FLOAT}>" if self.array_output else output
         self.loop_number = 0
 
         args = node.args
@@ -349,18 +355,28 @@ class Compiler:
             f"{self.block(body, depth + 2)}\n{indent}    }}\n{indent}}}"
         )
 
+    def return_value(self, expr):
+        if self.array_output:
+            match expr:
+                case ast.Call(func=ast.Name(id="array"), args=[ast.Constant(value="d"), values], keywords=[]):
+                    self.builtin("array")
+                    return _require(self.expression(values), self.output)
+                case _:
+                    raise Unsupported("array returns require array('d', values)")
+        if isinstance(expr, ast.Tuple) and expr.elts:
+            values = [self.expression(item) for item in expr.elts]
+            value = Value(_rust_tuple(item.code for item in values), _rust_tuple(item.kind for item in values))
+        else:
+            value = self.expression(expr)
+            if value in self.parameters and value.kind in VECTORS:
+                raise Unsupported("return a new list")
+        return _require(value, self.output)
+
     def statement(self, node, depth):
         indent = "    " * depth
         match node:
-            case ast.Return(value=ast.Tuple(elts=items)) if items:
-                values = [self.expression(item) for item in items]
-                value = Value(_rust_tuple(item.code for item in values), _rust_tuple(item.kind for item in values))
-                return f"return Some({_require(value, self.output)});"
             case ast.Return(value=expr) if expr is not None:
-                value = self.expression(expr)
-                if value in self.parameters and value.kind in VECTORS:
-                    raise Unsupported("return a new list")
-                return f"return Some({_require(value, self.output)});"
+                return f"return Some({self.return_value(expr)});"
             case ast.Assign(targets=[ast.Tuple(elts=targets)], value=ast.Tuple(elts=items)):
                 return self.tuple_assignment(targets, items)
             case ast.Assign(targets=[target], value=expr):
@@ -429,10 +445,23 @@ class Compiler:
             for value in self.values.values()
             if value not in self.parameters
         )
-        py_args = ", ".join(f"p{i}: &Bound<'_, PyAny>" for i, _ in enumerate(self.parameters))
+        py_args = [f"p{i}: &Bound<'_, PyAny>" for i, _ in enumerate(self.parameters)]
         conversions = ", ".join(
             f"rf::{READERS[value.kind]}(p{i})?" for i, value in enumerate(self.parameters)
         )
+        checked_call = f'kernel({conversions}).ok_or_else(|| PyValueError::new_err("operation outside the native contract"))'
+        result_type = self.output
+        result_code = checked_call
+        if self.array_output:
+            py_args.insert(0, "py: Python<'_>")
+            result_type = "Py<pyo3::types::PyBytes>"
+            result_code = f"""let values = {checked_call}?;
+    pyo3::types::PyBytes::new_with(py, std::mem::size_of_val(values.as_slice()), |bytes| {{
+        for (chunk, value) in bytes.chunks_exact_mut(std::mem::size_of::<f64>()).zip(values) {{
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }}
+        Ok(())
+    }}).map(Bound::unbind)"""
         return f"""
 fn kernel({arguments}) -> Option<{self.output}> {{
 {declarations}
@@ -441,8 +470,8 @@ fn kernel({arguments}) -> Option<{self.output}> {{
 }}
 
 #[pyfunction]
-fn run({py_args}) -> PyResult<{self.output}> {{
-    kernel({conversions}).ok_or_else(|| PyValueError::new_err("operation outside the native contract"))
+fn run({', '.join(py_args)}) -> PyResult<{result_type}> {{
+    {result_code}
 }}
 
 #[pymodule]
@@ -485,4 +514,4 @@ def compile_function(function):
 
     compiler = Compiler(node, set(live_code.co_varnames))
     rust = compiler.compile()
-    return Program(ast.dump(tree, include_attributes=False), rust, frozenset(compiler.names))
+    return Program(ast.dump(tree, include_attributes=False), rust, frozenset(compiler.names), compiler.array_output)
