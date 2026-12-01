@@ -32,8 +32,8 @@ jobs:
         run: |
           cargo --version
           rustc --version
-      - name: Install Rustfy
-        run: python -m pip install .
+      - name: Install Rustfy and the setuptools that its wheel hook tests need
+        run: python -m pip install . "setuptools>=77"
       - name: Test native execution and fallback
         run: python -m unittest discover -s tests -v
 
@@ -51,6 +51,10 @@ jobs:
             python: "3.14"
           - os: macos-latest
             python: "3.14"
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
 
     env:
       PYTHONUTF8: "1"
@@ -67,3 +71,19 @@ jobs:
         run: python -m pip install build "setuptools>=77"
       - name: Build the example wheels, then install and run them without Cargo
         run: python tools/prove_build_wheel.py
+
+  manylinux-wheel:
+    name: manylinux wheel without Cargo / CPython 3.10 and 3.14
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install build tools
+        run: python -m pip install build "setuptools>=77" cibuildwheel==4.3.5
+      - name: Build manylinux wheels with cibuildwheel, then install them in a fresh container without Rust
+        run: python tools/prove_manylinux_wheel.py --python cp310 --python cp314
