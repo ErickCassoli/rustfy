@@ -3,6 +3,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 def load_driver():
@@ -58,6 +59,90 @@ class ConsumerEnvironmentTests(unittest.TestCase):
     def test_venv_python_location_follows_the_platform_layout(self):
         expected = Path("v") / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
         self.assertEqual(self.driver.venv_python(Path("v")), expected)
+
+
+def elf(machine):
+    return b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + (3).to_bytes(2, "little") + machine.to_bytes(2, "little")
+
+
+def pe(machine):
+    return b"MZ" + bytes(0x3A) + (0x80).to_bytes(4, "little") + bytes(0x40) + b"PE\0\0" + machine.to_bytes(2, "little")
+
+
+def macho(cpu):
+    return b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little") + bytes(24)
+
+
+def fat_macho(*cpus):
+    entries = b"".join(cpu.to_bytes(4, "big") + bytes(16) for cpu in cpus)
+    return b"\xca\xfe\xba\xbe" + len(cpus).to_bytes(4, "big") + entries
+
+
+X86_64, ARM64 = 0x01000007, 0x0100000C
+
+
+class NativeArchitectureTests(unittest.TestCase):
+    """A wheel tag must not promise more CPU architectures than its binary holds."""
+
+    def setUp(self):
+        self.driver = load_driver()
+
+    def test_headers_of_the_three_platforms_are_recognized(self):
+        cases = [
+            (elf(0x3E), {"x86_64"}), (elf(0xB7), {"arm64"}),
+            (pe(0x8664), {"x86_64"}), (pe(0xAA64), {"arm64"}),
+            (macho(X86_64), {"x86_64"}), (macho(ARM64), {"arm64"}),
+            (fat_macho(X86_64, ARM64), {"x86_64", "arm64"}),
+        ]
+        for data, expected in cases:
+            with self.subTest(header=data[:4]):
+                self.assertEqual(self.driver.extension_architectures(data), frozenset(expected))
+
+    def test_unknown_or_truncated_files_name_no_architecture(self):
+        for data in (b"", b"not a native file", b"\x7fELF", b"MZ" + bytes(10)):
+            self.assertEqual(self.driver.extension_architectures(data), frozenset())
+
+    def test_platform_tags_claim_their_architectures(self):
+        claims = {
+            "demo-0.0.1-cp314-cp314-macosx_11_0_universal2.whl": {"x86_64", "arm64"},
+            "demo-0.0.1-cp314-cp314-macosx_11_0_arm64.whl": {"arm64"},
+            "demo-0.0.1-cp314-cp314-win_amd64.whl": {"x86_64"},
+            "demo-0.0.1-cp314-cp314-linux_x86_64.whl": {"x86_64"},
+            "demo-0.0.1-cp314-cp314-manylinux_2_28_aarch64.whl": {"arm64"},
+            "demo-0.0.1-py3-none-any.whl": set(),
+        }
+        for name, expected in claims.items():
+            with self.subTest(wheel=name):
+                self.assertEqual(self.driver.claimed_architectures(name), frozenset(expected))
+
+    def test_tag_that_claims_more_than_the_binary_is_reported(self):
+        thin = {"pkg/rf.so": frozenset({"arm64"})}
+        problem = self.driver.tag_overclaim("demo-0.0.1-cp314-cp314-macosx_11_0_universal2.whl", thin)
+        self.assertIn("pkg/rf.so", problem)
+        self.assertIn("x86_64", problem)
+        self.assertIsNone(self.driver.tag_overclaim("demo-0.0.1-cp314-cp314-macosx_11_0_arm64.whl", thin))
+        fat = {"pkg/rf.so": frozenset({"arm64", "x86_64"})}
+        self.assertIsNone(self.driver.tag_overclaim("demo-0.0.1-cp314-cp314-macosx_11_0_universal2.whl", fat))
+        self.assertIsNone(self.driver.tag_overclaim("demo-0.0.1-py3-none-any.whl", {}))
+
+    def test_unrecognized_binary_cannot_back_a_tag(self):
+        problem = self.driver.tag_overclaim("demo-0.0.1-cp314-cp314-win_amd64.whl", {"pkg/rf.pyd": frozenset()})
+        self.assertIn("pkg/rf.pyd", problem)
+
+    def test_universal2_python_is_tagged_for_the_architecture_cargo_builds(self):
+        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="arm64"), \
+                patch("sysconfig.get_platform", return_value="macosx-11.0-universal2"):
+            self.assertEqual(self.driver.host_platform_override(), {"_PYTHON_HOST_PLATFORM": "macosx-11.0-arm64"})
+        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="x86_64"), \
+                patch("sysconfig.get_platform", return_value="macosx-10.13-universal2"):
+            self.assertEqual(self.driver.host_platform_override(), {"_PYTHON_HOST_PLATFORM": "macosx-10.13-x86_64"})
+
+    def test_other_platforms_keep_their_own_tag(self):
+        with patch("sys.platform", "darwin"), patch("platform.machine", return_value="arm64"), \
+                patch("sysconfig.get_platform", return_value="macosx-11.0-arm64"):
+            self.assertEqual(self.driver.host_platform_override(), {})
+        with patch("sys.platform", "linux"), patch("sysconfig.get_platform", return_value="linux-x86_64"):
+            self.assertEqual(self.driver.host_platform_override(), {})
 
 
 def load_verifier():

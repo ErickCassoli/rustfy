@@ -20,16 +20,22 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "build-wheel"
 VERIFIER = Path(__file__).resolve().with_name("verify_build_wheel.py")
 RUST_VARIABLES = {"CARGO_HOME", "RUSTUP_HOME", "RUSTFY_CARGO", "RUSTFY_CACHE_DIR", "PYTHONPATH"}
 IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info")
+ELF_MACHINES = {0x3E: "x86_64", 0xB7: "arm64"}
+PE_MACHINES = {0x8664: "x86_64", 0xAA64: "arm64"}
+MACHO_CPUS = {0x01000007: "x86_64", 0x0100000C: "arm64"}
 
 
 def venv_python(venv):
@@ -54,11 +60,66 @@ def consumer_environment(base, venv, home, cache):
     return env
 
 
+def host_platform_override():
+    """Cargo builds for this machine only: tag a universal2 Python's wheel for that architecture."""
+    tag = sysconfig.get_platform()
+    if sys.platform == "darwin" and tag.endswith("-universal2"):
+        return {"_PYTHON_HOST_PLATFORM": f"{tag.rsplit('-', 1)[0]}-{platform.machine()}"}
+    return {}
+
+
 def builder_environment(base, cache):
     env = {name: value for name, value in base.items() if name != "RUSTFY_DEMO_PURE"}
     env["RUSTFY_CACHE_DIR"] = str(cache)
     env.setdefault("CARGO_BUILD_JOBS", "10")
+    env.update(host_platform_override())
     return env
+
+
+def extension_architectures(data):
+    """CPU architectures named in the header of an ELF, PE or Mach-O file (empty when unknown)."""
+    names = []
+    if data[:4] == b"\x7fELF" and len(data) >= 20:
+        names = [ELF_MACHINES.get(int.from_bytes(data[18:20], "big" if data[5] == 2 else "little"))]
+    elif data[:2] == b"MZ" and len(data) >= 0x40:
+        offset = int.from_bytes(data[0x3C:0x40], "little")
+        if data[offset:offset + 4] == b"PE\0\0":
+            names = [PE_MACHINES.get(int.from_bytes(data[offset + 4:offset + 6], "little"))]
+    elif data[:4] == b"\xcf\xfa\xed\xfe" and len(data) >= 8:
+        names = [MACHO_CPUS.get(int.from_bytes(data[4:8], "little"))]
+    elif data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
+        count = min(int.from_bytes(data[4:8], "big"), 8)
+        names = [MACHO_CPUS.get(int.from_bytes(data[8 + 20 * i:12 + 20 * i], "big")) for i in range(count)]
+    return frozenset(name for name in names if name)
+
+
+def claimed_architectures(wheel_name):
+    """Architectures that a wheel's platform tag promises (empty for pure Python or unknown tags)."""
+    platform_tag = Path(wheel_name).stem.split("-")[-1]
+    if platform_tag.endswith("universal2"):
+        return frozenset({"x86_64", "arm64"})
+    for suffix, name in (("x86_64", "x86_64"), ("amd64", "x86_64"), ("arm64", "arm64"), ("aarch64", "arm64")):
+        if platform_tag.endswith(suffix):
+            return frozenset({name})
+    return frozenset()
+
+
+def extension_report(wheel):
+    with ZipFile(wheel) as archive:
+        return {name: extension_architectures(archive.read(name))
+                for name in archive.namelist() if Path(name).suffix in (".pyd", ".so")}
+
+
+def tag_overclaim(wheel_name, found):
+    """Describe every extension that holds fewer architectures than the wheel tag promises."""
+    claimed = claimed_architectures(wheel_name)
+    problems = []
+    for name, architectures in sorted(found.items()):
+        missing = claimed - architectures
+        if missing:
+            held = ", ".join(sorted(architectures)) or "no recognizable architecture"
+            problems.append(f"{name} holds {held} but the tag also promises {', '.join(sorted(missing))}")
+    return "; ".join(problems) or None
 
 
 def run(command, env, cwd=None):
@@ -100,10 +161,14 @@ def verify_install(python, wheel, runtime_dir, expect, run_dir, base):
     return json.loads(output.read_text(encoding="utf-8"))
 
 
-def summarize(wheels, results):
+def summarize(wheels, found, results):
     print("\n== wheels ==")
     for label, wheel in wheels.items():
         print(f"{label:8} {wheel.name}  {wheel.stat().st_size} bytes  sha256 {sha256(wheel.read_bytes()).hexdigest()}")
+    print("\n== native extensions in the native wheel ==")
+    claimed = ", ".join(sorted(claimed_architectures(wheels["native"].name))) or "none"
+    for name, architectures in sorted(found.items()):
+        print(f"{name}: {', '.join(sorted(architectures)) or 'unknown'} (the wheel tag promises {claimed})")
     print("\n== installed without Cargo ==")
     for expect, data in results.items():
         backends = {name: check["info"]["backend"] for name, check in data["checks"].items() if "info" in check}
@@ -151,12 +216,16 @@ def main(argv=None):
                          run_dir / "native", builder_env)
     pure = build_wheel(venv_python(builder), copy_example(run_dir / "python-example"),
                        run_dir / "python", {**builder_env, "RUSTFY_DEMO_PURE": "1"})
+    found = extension_report(native)
+    problem = tag_overclaim(native.name, found)
+    if problem:
+        raise SystemExit(f"the wheel tag promises more than its binary holds: {problem}")
 
     results = {
         "rust": verify_install(python, native, runtime_dir, "rust", run_dir, base),
         "python": verify_install(python, pure, runtime_dir, "python", run_dir, base),
     }
-    summarize({"runtime": runtime, "native": native, "python": pure}, results)
+    summarize({"runtime": runtime, "native": native, "python": pure}, found, results)
     if not args.work_dir:
         shutil.rmtree(run_dir, ignore_errors=True)
 
