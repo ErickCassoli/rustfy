@@ -7,8 +7,12 @@ from pathlib import Path
 from rustfy._compiler import compile_function
 
 
+SMOKE_PATH = Path(__file__).resolve().parents[1] / "tools" / "smoke_installed.py"
+needs_tools = unittest.skipUnless(SMOKE_PATH.exists(), "tools/ is not part of the sdist")
+
+
 def load_smoke():
-    path = Path(__file__).resolve().parents[1] / "tools" / "smoke_installed.py"
+    path = SMOKE_PATH
     spec = importlib.util.spec_from_file_location("smoke_installed", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -21,6 +25,7 @@ def touch(directory, *names):
         (Path(directory) / name).write_bytes(b"")
 
 
+@needs_tools
 class FindDistributionTests(unittest.TestCase):
     def setUp(self):
         self.smoke = load_smoke()
@@ -48,6 +53,7 @@ class FindDistributionTests(unittest.TestCase):
                 self.smoke.find_distribution(Path(directory), "wheel")
 
 
+@needs_tools
 class SmokeProgramTests(unittest.TestCase):
     """The installed package must run the new subset in Rust, so the kernels must be in that subset."""
 
