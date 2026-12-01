@@ -9,7 +9,7 @@ from warnings import warn
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
 
-from . import _Runner, _build
+from . import _Runner, _build, _wheel_tags
 from ._compiler import Unsupported, compile_function
 
 
@@ -47,8 +47,36 @@ def extensions_for(*functions):
     return list(extensions.values())
 
 
+def _tag_wheel_by_binaries(distribution, held):
+    """Make the wheel command tag the wheel for the architectures the Rustfy binaries hold."""
+    wheel = distribution.get_command_obj("bdist_wheel", create=False)
+    if wheel is None:
+        return
+    already_wrapped = hasattr(wheel, "_rustfy_held")
+    wheel._rustfy_held = held
+    if already_wrapped:
+        return
+    get_tag = wheel.get_tag
+
+    def tagged():
+        implementation, abi, platform = get_tag()
+        derived = not getattr(wheel, "plat_name_supplied", False)
+        return implementation, abi, _wheel_tags.platform_tag(platform, wheel._rustfy_held, narrow=derived)
+
+    wheel.get_tag = tagged
+
+
 class RustfyBuildExt(build_ext):
-    """Build Rustfy kernels and let setuptools package their native files."""
+    """Build Rustfy kernels and let setuptools package their native files.
+
+    The wheel tag follows the binaries: Cargo builds for this machine only, so a universal2
+    Python on macOS gets a wheel tagged for that one architecture, and a tag that promises an
+    architecture the binaries lack fails the wheel build.
+    """
+
+    def initialize_options(self):
+        super().initialize_options()
+        self.rustfy_architectures = {}
 
     def build_extension(self, extension):
         if not isinstance(extension, _RustfyExtension):
@@ -59,4 +87,12 @@ class RustfyBuildExt(build_ext):
             raise RuntimeError(f"Rustfy and setuptools disagree on the extension name: {destination.name}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(native.artifact, destination)
-        print(f"Rustfy {extension.name}: Cargo {native.build_seconds:.3f}s, cache hit: {native.cache_hit}")
+        held = _wheel_tags.file_architectures(destination)
+        self.rustfy_architectures[extension.name] = held
+        print(f"Rustfy {extension.name}: Cargo {native.build_seconds:.3f}s, cache hit: {native.cache_hit}, "
+              f"architectures: {', '.join(sorted(held)) or 'unknown'}")
+
+    def run(self):
+        super().run()
+        if self.rustfy_architectures:
+            _tag_wheel_by_binaries(self.distribution, frozenset.intersection(*self.rustfy_architectures.values()))
