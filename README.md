@@ -70,9 +70,7 @@ the check. A mismatch returns the Python result and disables Rust for that
 decorated function. Functions should be pure and their inputs should stay
 stable throughout the call.
 
-### In development
-
-Install the development source with `python -m pip install .` from the checkout.
+### New in 0.1.2
 
 - Numeric lists support direct `for value in items` loops. A locally allocated
   list can use `items[i] += value`. A loop over a local list visits appended
@@ -88,8 +86,8 @@ Install the development source with `python -m pip install .` from the checkout.
 
 A function can request compact double output with the standard library's
 `array` constructor. Its Python implementation returns the same array if the
-native call falls back. The development build compares tuple and array elements
-individually with `verify=True`.
+native call falls back. With `verify=True`, tuple and array elements are
+compared individually.
 
 ```python
 from array import array
@@ -168,8 +166,12 @@ implementations. Use `--repeats` to set the number of timed calls.
 python -m unittest discover -s tests -v
 ```
 
-The GitHub Actions matrix builds and imports native extensions on Windows,
-Ubuntu, and macOS. The suite checks cache reuse in a new process, Python
-fallbacks, and the benchmark CLI.
+The GitHub Actions matrix builds and imports native extensions with CPython
+3.10 to 3.14 on Windows, Ubuntu, and macOS. The suite checks cache reuse in a
+new process, Python fallbacks, and the benchmark CLI. Other jobs build the
+wheel and the sdist once, install both in new environments, and run the
+differential stress test and a cache check against Rustfy 0.1.1 on the same
+three systems. Those scripts are in `tools/`, with usage in `tools/README.md`.
+They are not part of the wheel.
 
 [MIT License](LICENSE)

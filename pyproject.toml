@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rustfy"
-version = "0.1.1"
+version = "0.1.2"
 description = "Compile typed Python loops to Rust with a decorator and optional shadow checks."
 readme = "README.md"
 requires-python = ">=3.10"

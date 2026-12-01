@@ -1,13 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-01
 
-- Compile direct iteration over numeric lists and augmented assignments to
-  elements of local lists.
-- Compile flat parallel assignments, swaps of local lists, and fixed scalar
-  tuple returns.
-- Accept read-only `str` inputs for simple operations on Unicode code points.
-- Accelerate explicit `array('d', values)` returns from `list[float]` kernels.
+### Added
+
+- Compile direct iteration over numeric lists, `for value in items`, and
+  augmented assignment to elements of local lists, `items[i] += value`.
+- Compile flat parallel assignments such as `a, b = b, a + b`, and swaps of
+  local lists.
+- Return fixed tuples of one to twelve `int`, `float`, and `bool` values.
+  `verify=True` compares them element by element.
+- Accept read-only `str` inputs for length, indexing, iteration, comparisons,
+  and character membership in string literals, using Unicode code points.
+  Unpaired surrogates and `str` subclasses use Python for that call.
+- Return `array('d', values)` from `list[float]` kernels without creating a
+  Python float for each element. `verify=True` checks the type, the format,
+  and each element.
+
+### Compatibility
+
+- The public API does not change. Of the 52 example functions in
+  `tools/capability_cases.py`, 20 compile under 0.1.1 and all 20 keep the same
+  cache key, so an extension that 0.1.1 built is reused without Cargo. 14 more
+  functions now compile.
+- Code outside the supported subset still falls back to Python for the call and
+  keeps the original result or exception.
+
+### Development tools
+
+- `tools/` holds the differential stress test, the capability map, and the
+  benchmark scripts. They are not part of the wheel.
 
 ## 0.1.1 - 2026-12-01
 
