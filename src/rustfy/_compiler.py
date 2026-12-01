@@ -14,6 +14,7 @@ class Unsupported(ValueError):
 
 
 INT, FLOAT, BOOL = "i64", "f64", "bool"
+SCALARS = {"int": INT, "float": FLOAT, "bool": BOOL}
 VECTORS = {"Vec<i64>": INT, "Vec<f64>": FLOAT}
 READERS = {
     INT: "read_int",
@@ -49,15 +50,25 @@ class Value:
     kind: str
 
 
-def _annotation(node):
+def _rust_tuple(items):
+    return f"({', '.join(items)},)"
+
+
+def _annotation(node, *, tuple_return=False):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         node = ast.parse(node.value, mode="eval").body
-    if isinstance(node, ast.Name) and node.id in {"int", "float", "bool"}:
-        return {"int": INT, "float": FLOAT, "bool": BOOL}[node.id]
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "list":
-        item = _annotation(node.slice)
-        if item in (INT, FLOAT):
-            return f"Vec<{item}>"
+    if isinstance(node, ast.Name) and node.id in SCALARS:
+        return SCALARS[node.id]
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        if node.value.id == "list":
+            item = _annotation(node.slice)
+            if item in (INT, FLOAT):
+                return f"Vec<{item}>"
+        if tuple_return and node.value.id == "tuple":
+            items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if 1 <= len(items) <= 12 and all(isinstance(item, ast.Name) and item.id in SCALARS for item in items):
+                return _rust_tuple(SCALARS[item.id] for item in items)
+            raise Unsupported("tuple returns require 1 to 12 scalar annotations")
     raise Unsupported("annotations must be int, float, bool, list[int], or list[float]")
 
 
@@ -143,7 +154,7 @@ class Compiler:
         self.values = {}
         self.parameters = []
         self.names = set()
-        self.output = _annotation(node.returns)
+        self.output = _annotation(node.returns, tuple_return=True)
         self.loop_number = 0
 
         args = node.args
@@ -341,6 +352,10 @@ class Compiler:
     def statement(self, node, depth):
         indent = "    " * depth
         match node:
+            case ast.Return(value=ast.Tuple(elts=items)) if items:
+                values = [self.expression(item) for item in items]
+                value = Value(_rust_tuple(item.code for item in values), _rust_tuple(item.kind for item in values))
+                return f"return Some({_require(value, self.output)});"
             case ast.Return(value=expr) if expr is not None:
                 value = self.expression(expr)
                 if value in self.parameters and value.kind in VECTORS:

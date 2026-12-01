@@ -43,7 +43,7 @@ def _equivalent(python, rust):
         return math.isclose(python, rust, rel_tol=_REL_TOL, abs_tol=_ABS_TOL)
     if kind in (int, bool):
         return python == rust
-    if kind is list:
+    if kind in (list, tuple):
         return len(python) == len(rust) and all(_equivalent(a, b) for a, b in zip(python, rust))
     return False
 
