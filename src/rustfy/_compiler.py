@@ -270,6 +270,28 @@ class Compiler:
         if value.kind not in VECTORS or value in self.parameters:
             raise Unsupported("only locally allocated vectors can be mutated")
 
+    def tuple_assignment(self, targets, items):
+        if len(targets) != len(items) or not items:
+            raise Unsupported("tuple assignment requires matching nonempty sides")
+        values = [self.expression(item) for item in items]
+        if any(value.kind in VECTORS for value in values):
+            if not all(isinstance(target, ast.Name) for target in targets):
+                raise Unsupported("lists in tuple assignment must be local variables")
+            variables = [self.reference(target.id) for target in targets]
+            if len(set(variables)) != len(values) or set(variables) != set(values):
+                raise Unsupported("tuple assignment may only rearrange distinct local lists")
+            for variable in variables:
+                self.mutable_vector(variable)
+            left = ", ".join(variable.code for variable in variables)
+            right = ", ".join(_require(value, variable.kind) for variable, value in zip(variables, values))
+            return f"({left},) = ({right},);"
+
+        # Evaluate every right-hand expression before assigning targets from left to right.
+        temporaries = [Value(f"item{i}", value.kind) for i, value in enumerate(values)]
+        reads = [f"let {temp.code} = {value.code};" for temp, value in zip(temporaries, values)]
+        writes = [self.assign(target, temp) for target, temp in zip(targets, temporaries)]
+        return "{ " + " ".join(reads + writes) + " }"
+
     def for_loop(self, target, args, body, depth):
         self.builtin("range")
         values = [_require(self.expression(arg), INT) for arg in args]
@@ -296,6 +318,8 @@ class Compiler:
                 if value in self.parameters and value.kind in VECTORS:
                     raise Unsupported("return a new list")
                 return f"return Some({_require(value, self.output)});"
+            case ast.Assign(targets=[ast.Tuple(elts=targets)], value=ast.Tuple(elts=items)):
+                return self.tuple_assignment(targets, items)
             case ast.Assign(targets=[target], value=expr):
                 return self.assign(target, self.expression(expr))
             case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation, value=expr) if expr is not None:
