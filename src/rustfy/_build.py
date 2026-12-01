@@ -42,6 +42,7 @@ fn main() {
 """
 _PRELUDE = Path(__file__).with_name("_prelude.rs")
 _BUILD_TIMEOUT = 300
+_BUNDLED_DIRECTORY = "_rustfy_native"
 
 
 class BuildError(RuntimeError):
@@ -52,7 +53,7 @@ class BuildError(RuntimeError):
 class Native:
     function: Callable
     artifact: Path
-    cache_hit: bool
+    cache_hit: bool | None
     build_seconds: float
 
 
@@ -183,17 +184,39 @@ def _publish(staging, entry):
         raise
 
 
-def prepare(program):
+def _artifact_spec(program):
     extension = sysconfig.get_config_var("EXT_SUFFIX")
     if not extension:
         raise BuildError("Python has no native extension suffix")
     prelude = _PRELUDE.read_text(encoding="utf-8")
     key = _key(program, prelude, extension)
     module = f"rf_{key[:32]}"
+    return prelude, key, module, f"{module}{extension}"
+
+
+def _open_native(module, artifact, cache_hit, build_seconds=0.0):
+    try:
+        function = _load(module, artifact)
+    except (OSError, ImportError, AttributeError) as error:
+        raise BuildError(f"load failed: {error}") from error
+    return Native(function, artifact, cache_hit, build_seconds)
+
+
+def load_prebuilt(program, source_file):
+    _, _, module, filename = _artifact_spec(program)
+    directory = Path(source_file).resolve().parent / _BUNDLED_DIRECTORY
+    artifact = directory / filename
+    if not _complete_artifact(artifact):
+        raise BuildError("prebuilt extension missing or incompatible")
+    return _open_native(module, artifact, cache_hit=None)
+
+
+def prepare(program):
+    prelude, key, module, filename = _artifact_spec(program)
     root = _cache_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     entry = root / key
-    artifact = entry / f"{module}{extension}"
+    artifact = entry / filename
     build_seconds = 0.0
 
     cache_hit = _complete_artifact(artifact)
@@ -211,8 +234,4 @@ def prepare(program):
                     shutil.copyfile(library, staging / artifact.name)
                     _publish(staging, entry)
 
-    try:
-        function = _load(module, artifact)
-    except (OSError, ImportError, AttributeError) as error:
-        raise BuildError(f"load failed: {error}") from error
-    return Native(function, artifact, cache_hit, build_seconds)
+    return _open_native(module, artifact, cache_hit, build_seconds)

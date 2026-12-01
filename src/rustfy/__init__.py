@@ -52,9 +52,10 @@ def _equivalent(python, rust):
 
 
 class _Runner:
-    def __init__(self, function, verify):
+    def __init__(self, function, verify, mode):
         self.function = function
         self.verify = verify
+        self.mode = mode
         self.lock = RLock()
         self.program = None
         self.native = None
@@ -86,7 +87,10 @@ class _Runner:
             return
 
         try:
-            self.native = _build.prepare(self.program)
+            if self.mode == "build":
+                self.native = _build.load_prebuilt(self.program, self.code.co_filename)
+            else:
+                self.native = _build.prepare(self.program)
         except _build.BuildError as error:
             self.reason = str(error)
         except Exception as error:
@@ -163,11 +167,13 @@ class _Runner:
             )
 
 
-def rustfy(function=None, *, verify=False):
-    """Decorate a pure, typed numeric function; unsupported calls run in Python."""
+def rustfy(function=None, *, verify=False, mode="jit"):
+    """Decorate a typed function, compiling in JIT mode or loading a built wheel."""
+    if mode not in ("jit", "build"):
+        raise ValueError("mode must be 'jit' or 'build'")
 
     def decorate(original):
-        runner = _Runner(original, verify)
+        runner = _Runner(original, verify, mode)
 
         @wraps(original)
         def wrapped(*args, **kwargs):
