@@ -61,3 +61,17 @@ fallbacks. Each native case compares the exact output with the original
 function and records the first call and paired warm timings. Use a fresh
 cache directory to measure the first build. Point `PYTHONPATH` at another
 checkout to run the same probes against it.
+
+## Build-wheel proof
+
+`examples/build-wheel` is a setuptools project with two selected native
+kernels and one function that runs in Python. It depends on the local
+`rustfy==0.1.1+buildproof.1` wheel from this branch. Build that dependency
+with `python -m build --wheel` and make it available in the build environment.
+Set `RUSTFY_DEMO_PURE=1` in a fresh copy of the example to build its
+`py3-none-any` wheel.
+
+Run `tools/verify_build_wheel.py --help` for the proof command. Use a fresh
+venv, an empty compilation cache path, and a process without Rust on PATH or
+in its home directory. The verifier installs local wheels only and checks
+their tags, native files, runtime results, fallback and process audit.
