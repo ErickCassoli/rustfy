@@ -15,14 +15,17 @@ class Unsupported(ValueError):
 
 
 INT, FLOAT, BOOL = "i64", "f64", "bool"
+CHAR, TEXT = "u32", "Vec<u32>"
 SCALARS = {"int": INT, "float": FLOAT, "bool": BOOL}
 VECTORS = {"Vec<i64>": INT, "Vec<f64>": FLOAT}
+SEQUENCES = {**VECTORS, TEXT: CHAR}
 READERS = {
-    INT: "read_int",
-    FLOAT: "read_float",
-    BOOL: "read_bool",
-    "Vec<i64>": "read_ints",
-    "Vec<f64>": "read_floats",
+    INT: "rf::read_int",
+    FLOAT: "rf::read_float",
+    BOOL: "rf::read_bool",
+    "Vec<i64>": "rf::read_ints",
+    "Vec<f64>": "rf::read_floats",
+    TEXT: "read_text",
 }
 BUILTINS = dict(len=len, range=range, abs=abs, min=min, max=max, pow=pow, array=array)
 SQRT = math.sqrt
@@ -56,11 +59,15 @@ def _rust_tuple(items):
     return f"({', '.join(items)},)"
 
 
-def _annotation(node, *, returns=False):
+def _annotation(node, *, returns=False, parameter=False):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         node = ast.parse(node.value, mode="eval").body
     if isinstance(node, ast.Name) and node.id in SCALARS:
         return SCALARS[node.id]
+    if isinstance(node, ast.Name) and node.id == "str":
+        if parameter:
+            return TEXT
+        raise Unsupported("str is only supported as an input annotation")
     if returns and isinstance(node, ast.Name) and node.id == "array":
         return "array"
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
@@ -167,7 +174,7 @@ class Compiler:
         if args.vararg or args.kwarg:
             raise Unsupported("variadic parameters")
         for argument in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            self.parameters.append(self.bind(argument.arg, _annotation(argument.annotation)))
+            self.parameters.append(self.bind(argument.arg, _annotation(argument.annotation, parameter=True)))
 
     def bind(self, name, kind):
         value = self.values.get(name)
@@ -189,8 +196,8 @@ class Compiler:
 
     def indexed(self, node):
         vector = self.expression(node.value)
-        if vector.kind not in VECTORS:
-            raise Unsupported("indexing requires a vector")
+        if vector.kind not in SEQUENCES:
+            raise Unsupported("indexing requires a typed list or string")
         return vector, _require(self.expression(node.slice), INT)
 
     def expression(self, node):
@@ -201,11 +208,13 @@ class Compiler:
                 return Value(f"{value}i64", INT)
             case ast.Constant(value=value) if type(value) is float and math.isfinite(value):
                 return Value(f"{value!r}f64", FLOAT)
+            case ast.Constant(value=value) if isinstance(value, str) and len(value) == 1:
+                return Value(f"{ord(value)}u32", CHAR)
             case ast.Name(id=name):
                 return self.reference(name)
             case ast.Subscript():
                 vector, index = self.indexed(node)
-                return Value(f"rf::get(&{vector.code}, {index})?", VECTORS[vector.kind])
+                return Value(f"rf::get(&{vector.code}, {index})?", SEQUENCES[vector.kind])
             case ast.BinOp(left=left, op=op, right=right):
                 return _binary(op, self.expression(left), self.expression(right))
             case ast.UnaryOp(op=ast.Not(), operand=operand):
@@ -220,6 +229,14 @@ class Compiler:
                 value = self.expression(operand)
                 if value.kind in (INT, FLOAT):
                     return value
+            case ast.Compare(
+                left=left, ops=[op], comparators=[ast.Constant(value=text)]
+            ) if isinstance(op, (ast.In, ast.NotIn)) and isinstance(text, str):
+                char = _require(self.expression(left), CHAR)
+                # The empty literal still evaluates the left side, which may fail an index check.
+                pattern = " | ".join(f"{ord(item)}u32" for item in dict.fromkeys(text)) or "_ if false"
+                prefix = "!" if isinstance(op, ast.NotIn) else ""
+                return Value(f"{prefix}matches!({char}, {pattern})", BOOL)
             case ast.Compare(left=left, ops=[op], comparators=[right]):
                 return _comparison(op, self.expression(left), self.expression(right))
             case ast.BoolOp(op=op, values=values):
@@ -228,8 +245,8 @@ class Compiler:
                 return Value(f"({operator.join(parts)})", BOOL)
             case ast.IfExp(test=test, body=body, orelse=otherwise):
                 left, right = self.expression(body), self.expression(otherwise)
-                if left.kind in VECTORS:
-                    raise Unsupported("vector expressions require a local variable")
+                if left.kind in SEQUENCES:
+                    raise Unsupported("conditional sequence expressions")
                 condition = _truth(self.expression(test))
                 return Value(f"(if {condition} {{ {left.code} }} else {{ {_require(right, left.kind)} }})", left.kind)
             case ast.Call(func=func, args=args, keywords=[]):
@@ -252,14 +269,14 @@ class Compiler:
                 return Value(f"rf::sqrt({_float(args[0])})?", FLOAT)
             case ast.Name(id=name):
                 self.builtin(name)
-                if name == "len" and len(args) == 1 and args[0].kind in VECTORS:
+                if name == "len" and len(args) == 1 and args[0].kind in SEQUENCES:
                     return Value(f"({args[0].code}.len() as i64)", INT)
                 if name == "abs" and len(args) == 1:
                     arg = args[0]
                     if arg.kind == FLOAT:
                         return Value(f"({arg.code}).abs()", FLOAT)
                     return Value(f"({_require(arg, INT)}).checked_abs()?", INT)
-                if name in ("min", "max") and len(args) >= 2 and args[0].kind not in VECTORS:
+                if name in ("min", "max") and len(args) >= 2 and args[0].kind not in SEQUENCES:
                     kind = args[0].kind
                     code = args[0].code
                     for arg in args[1:]:
@@ -272,8 +289,8 @@ class Compiler:
     def assign(self, target, value):
         match target:
             case ast.Name(id=name):
-                if value.kind in VECTORS:
-                    raise Unsupported("use an annotated empty list for local vectors")
+                if value.kind in SEQUENCES:
+                    raise Unsupported("sequence assignments require an annotated empty list")
                 variable = self.bind(name, value.kind)
                 return f"{variable.code} = {value.code};"
             case ast.Subscript():
@@ -329,9 +346,9 @@ class Compiler:
 
     def sequence_loop(self, target, source, body, depth):
         vector = self.reference(source)
-        if vector.kind not in VECTORS:
-            raise Unsupported("direct iteration requires a typed list")
-        variable = self.bind(target, VECTORS[vector.kind]).code
+        if vector.kind not in SEQUENCES:
+            raise Unsupported("direct iteration requires a typed list or string")
+        variable = self.bind(target, SEQUENCES[vector.kind]).code
         number = self.loop_number
         self.loop_number += 1
         item = f"item{number}"
@@ -447,8 +464,17 @@ class Compiler:
         )
         py_args = [f"p{i}: &Bound<'_, PyAny>" for i, _ in enumerate(self.parameters)]
         conversions = ", ".join(
-            f"rf::{READERS[value.kind]}(p{i})?" for i, value in enumerate(self.parameters)
+            f"{READERS[value.kind]}(p{i})?" for i, value in enumerate(self.parameters)
         )
+        text_reader = ""
+        if any(value.kind == TEXT for value in self.parameters):
+            text_reader = """
+fn read_text(value: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    use pyo3::types::{PyString, PyStringMethods};
+    let text = value.cast_exact::<PyString>()?.to_str()?;
+    Ok(text.chars().map(u32::from).collect())
+}
+"""
         checked_call = f'kernel({conversions}).ok_or_else(|| PyValueError::new_err("operation outside the native contract"))'
         result_type = self.output
         result_code = checked_call
@@ -462,7 +488,7 @@ class Compiler:
         }}
         Ok(())
     }}).map(Bound::unbind)"""
-        return f"""
+        return f"""{text_reader}
 fn kernel({arguments}) -> Option<{self.output}> {{
 {declarations}
 {statements}
