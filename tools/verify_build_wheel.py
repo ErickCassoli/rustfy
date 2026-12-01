@@ -20,6 +20,34 @@ from time import perf_counter_ns
 from zipfile import ZipFile
 
 
+PROCESS_EVENTS = {"subprocess.Popen", "os.exec", "os.spawn", "os.posix_spawn", "os.system", "os.startfile"}
+# Platform probes made by pip itself: its vendored `distro` module runs these two exact commands
+# while it builds the User-Agent on Linux. Anything else, Rust tools included, is rejected.
+POSIX_PLATFORM_PROBES = {("lsb_release", "-a"), ("uname", "-rs")}
+
+
+def make_audit(attempted_processes, platform_probes, windows=os.name == "nt"):
+    """Return an audit hook that rejects every process except pip's own platform probes."""
+
+    def audit(event, arguments):
+        if event not in PROCESS_EVENTS:
+            return
+        if event == "subprocess.Popen":
+            executable, command = arguments[:2]
+            if windows:
+                system_cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                if isinstance(executable, str) and Path(executable) == system_cmd and command == f'{executable} /c "ver"':
+                    platform_probes.append(command)
+                    return
+            elif isinstance(command, (list, tuple)) and tuple(map(str, command)) in POSIX_PLATFORM_PROBES:
+                platform_probes.append(" ".join(map(str, command)))
+                return
+        attempted_processes.append((event, str(arguments[0])))
+        raise RuntimeError(f"unexpected process during installation or runtime: {event}")
+
+    return audit
+
+
 def wheel_contents(wheel):
     with ZipFile(wheel) as archive:
         names = archive.namelist()
@@ -162,19 +190,7 @@ def main():
 
     attempted_processes = []
     platform_probes = []
-
-    def audit(event, arguments):
-        if event in {"subprocess.Popen", "os.exec", "os.spawn", "os.posix_spawn", "os.system", "os.startfile"}:
-            if event == "subprocess.Popen" and os.name == "nt":
-                executable, command = arguments[:2]
-                system_cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
-                if isinstance(executable, str) and Path(executable) == system_cmd and command == f'{executable} /c "ver"':
-                    platform_probes.append(command)
-                    return
-            attempted_processes.append((event, str(arguments[0])))
-            raise RuntimeError(f"unexpected process during installation or runtime: {event}")
-
-    sys.addaudithook(audit)
+    sys.addaudithook(make_audit(attempted_processes, platform_probes))
     inventory = wheel_contents(args.wheel)
     native_wheel = args.expect != "python"
     assert len(inventory["extensions"]) == (2 if native_wheel else 0), inventory

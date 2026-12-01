@@ -74,7 +74,11 @@ Set `RUSTFY_DEMO_PURE=1` in a fresh copy of the example to build its
 Run `tools/verify_build_wheel.py --help` for the proof command. Use a fresh
 venv, an empty compilation cache path, and a process without Rust on PATH or
 in its home directory. The verifier installs local wheels only and checks
-their tags, native files, runtime results, fallback and process audit.
+their tags, native files, runtime results, fallback and process audit. The
+audit rejects every process except the platform probes pip makes itself,
+which it records in the JSON: `cmd.exe /c "ver"` on Windows, and
+`lsb_release -a` or `uname -rs` on Linux. Starting Cargo or anything else
+fails the run.
 
 ### One command
 
