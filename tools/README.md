@@ -101,3 +101,18 @@ narrows a `universal2` tag to it.
 Without `--work-dir` it uses a temporary directory and removes it after a
 passing run. The CI job `wheel without Cargo` runs it on Windows, Linux and
 macOS.
+
+### manylinux
+
+```sh
+python -m pip install build "setuptools>=77" cibuildwheel==4.3.5
+python tools/prove_manylinux_wheel.py [--python cp314 ...] [--work-dir DIR]
+```
+
+With Docker, `prove_manylinux_wheel.py` builds the example with cibuildwheel
+inside a `manylinux_2_28` container where rustup installs Rust, lets
+auditwheel turn each wheel into a manylinux wheel, then installs it in a new
+manylinux container that has no network and no Rust, and runs the verifier
+there with an empty home directory. It builds `cp310` and `cp314` unless you
+pass `--python`. Cargo is not needed on the host. The CI job
+`manylinux wheel without Cargo` runs it.
