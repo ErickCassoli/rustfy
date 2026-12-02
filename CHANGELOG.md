@@ -19,7 +19,7 @@
 
 ### Compatibility
 
-- The public API does not change. Of the 52 example functions in
+- The public API does not change. Of the 46 example functions in
   `tools/capability_cases.py`, 20 compile under 0.1.1 and all 20 keep the same
   cache key, so an extension that 0.1.1 built is reused without Cargo. 14 more
   functions now compile.

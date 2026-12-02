@@ -174,4 +174,4 @@ differential stress test and a cache check against Rustfy 0.1.1 on the same
 three systems. Those scripts are in `tools/`, with usage in `tools/README.md`.
 They are not part of the wheel.
 
-[MIT License](LICENSE)
+[MIT License](https://github.com/ErickCassoli/rustfy/blob/main/LICENSE)
